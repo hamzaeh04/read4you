@@ -1,7 +1,9 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:sizer/sizer.dart';
 
+import '../../../core/services/tts/tts_service.dart';
 import '../controller/book_controller.dart';
 import '../model/book_model.dart';
 
@@ -107,26 +109,15 @@ class BookPageView extends StatelessWidget {
                                       for (var i = 0;
                                           i < paragraphWordLists[p].length;
                                           i++)
-                                        TextSpan(
-                                          text: i ==
-                                                  paragraphWordLists[p]
-                                                          .length -
-                                                      1
-                                              ? paragraphWordLists[p][i]
-                                              : '${paragraphWordLists[p][i]} ',
-                                          style: TextStyle(
-                                            color: _wordColor(
-                                              controller,
+                                        _wordSpan(
+                                          context: context,
+                                          word: paragraphWordLists[p][i],
+                                          trailingSpace: i !=
+                                              paragraphWordLists[p].length -
+                                                  1,
+                                          wordIndex:
                                               paragraphStartIndices[p] + i,
-                                            ),
-                                            fontWeight: controller.wrongWords
-                                                    .contains(
-                                                        paragraphStartIndices[
-                                                                p] +
-                                                            i)
-                                                ? FontWeight.bold
-                                                : FontWeight.normal,
-                                          ),
+                                          controller: controller,
                                         ),
                                     ],
                                   ),
@@ -152,15 +143,61 @@ class BookPageView extends StatelessWidget {
     );
   }
 
-  Color _wordColor(BookController controller, int wordIndex) {
-    if (controller.correctWords.contains(wordIndex)) {
-      return Colors.green.shade700;
-    }
+  /// Builds one word's span. Words not yet attempted keep the paragraph's
+  /// default color and aren't tappable; a wrong word is red, bold, and
+  /// tappable to open a "hear it" dialog.
+  TextSpan _wordSpan({
+    required BuildContext context,
+    required String word,
+    required bool trailingSpace,
+    required int wordIndex,
+    required BookController controller,
+  }) {
+    final isCorrect = controller.correctWords.contains(wordIndex);
+    final isWrong = controller.wrongWords.contains(wordIndex);
 
-    if (controller.wrongWords.contains(wordIndex)) {
-      return Colors.red.shade700;
-    }
+    return TextSpan(
+      text: trailingSpace ? '$word ' : word,
+      style: TextStyle(
+        color: isCorrect
+            ? Colors.green.shade700
+            : isWrong
+                ? Colors.red.shade700
+                : Colors.black87,
+        fontWeight: isWrong ? FontWeight.bold : FontWeight.normal,
+      ),
+      recognizer: isWrong
+          ? (TapGestureRecognizer()
+            ..onTap = () => _showWrongWordDialog(context, word))
+          : null,
+    );
+  }
 
-    return Colors.black87;
+  void _showWrongWordDialog(BuildContext context, String word) {
+    showDialog(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+        ),
+        title: Text(
+          word,
+          textAlign: TextAlign.center,
+          style: const TextStyle(fontWeight: FontWeight.bold),
+        ),
+        content: IconButton(
+          iconSize: 40,
+          icon: const Icon(Icons.volume_up, color: Colors.blue),
+          onPressed: () => Get.find<TtsService>().speak(word),
+        ),
+        actionsAlignment: MainAxisAlignment.center,
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
   }
 }

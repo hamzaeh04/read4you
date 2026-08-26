@@ -1,6 +1,5 @@
 import 'package:ebook_learning/features/book/controller/book_controller.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_easyloading/flutter_easyloading.dart';
 import 'package:get/get.dart';
 import 'package:page_flip/page_flip.dart';
 import 'package:sizer/sizer.dart';
@@ -21,9 +20,6 @@ class _BookScreenState extends State<BookScreen> {
 
   final BookController _readingController =
   Get.find<BookController>();
-
-  bool isListening = false;
-  bool isChecking = false;
 
   @override
   void initState() {
@@ -52,44 +48,16 @@ class _BookScreenState extends State<BookScreen> {
 
   @override
   void dispose() {
-    _readingController.cancelListening();
+    _readingController.stopListening();
     super.dispose();
   }
 
   Future<void> toggleMicrophone() async {
-    if (isChecking) return;
-
-    if (isListening) {
-      setState(() {
-        isChecking = true;
-      });
-
-      EasyLoading.show(
-        status: 'Checking your reading...',
-        maskType: EasyLoadingMaskType.black,
-      );
-
+    if (_readingController.isListening) {
       await _readingController.stopListening();
-
-      EasyLoading.dismiss();
-
-      if (!mounted) return;
-
-      setState(() {
-        isListening = false;
-        isChecking = false;
-      });
-
-      return;
+    } else {
+      await _readingController.startListening();
     }
-
-    await _readingController.startListening();
-
-    if (!mounted) return;
-
-    setState(() {
-      isListening = _readingController.isListening;
-    });
   }
 
   @override
@@ -116,40 +84,58 @@ class _BookScreenState extends State<BookScreen> {
             ),
 
             /// MICROPHONE
-            Padding(
-              padding: EdgeInsets.only(
-                top: 1.h,
-                bottom: 2.h,
-              ),
-              child: GestureDetector(
-                onTap: toggleMicrophone,
-                child: Container(
-                  width: 7.h,
-                  height: 7.h,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: isChecking
-                        ? Colors.grey
-                        : isListening
+            /// Wrapped in GetBuilder because listening/checking state now
+            /// changes from a background chunk-recording loop in the
+            /// controller, not only right after an awaited call here.
+            GetBuilder<BookController>(
+              builder: (controller) {
+                final isListening = controller.isListening;
+                final isChecking = controller.isChecking;
+
+                return Padding(
+                  padding: EdgeInsets.only(
+                    top: 1.h,
+                    bottom: 2.h,
+                  ),
+                  child: GestureDetector(
+                    onTap: toggleMicrophone,
+                    child: Container(
+                      width: 7.h,
+                      height: 7.h,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: isListening
                             ? Colors.red
                             : Colors.blue,
-                    boxShadow: [
-                      BoxShadow(
-                        blurRadius: 10,
-                        offset: const Offset(0, 4),
-                        color: Colors.black.withOpacity(0.2),
+                        boxShadow: [
+                          BoxShadow(
+                            blurRadius: 10,
+                            offset: const Offset(0, 4),
+                            color: Colors.black.withOpacity(0.2),
+                          ),
+                        ],
                       ),
-                    ],
+                      child: isChecking
+                          ? Padding(
+                              padding: EdgeInsets.all(1.8.h),
+                              child: const CircularProgressIndicator(
+                                strokeWidth: 2,
+                                valueColor: AlwaysStoppedAnimation(
+                                  Colors.white,
+                                ),
+                              ),
+                            )
+                          : Icon(
+                              isListening
+                                  ? Icons.mic
+                                  : Icons.mic_none_rounded,
+                              size: 3.5.h,
+                              color: Colors.white,
+                            ),
+                    ),
                   ),
-                  child: Icon(
-                    isListening
-                        ? Icons.mic
-                        : Icons.mic_none_rounded,
-                    size: 3.5.h,
-                    color: Colors.white,
-                  ),
-                ),
-              ),
+                );
+              },
             ),
           ],
         ),

@@ -2,27 +2,32 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:http/http.dart' as http;
-import 'package:http_parser/http_parser.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
+import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'pronunciation_check_result.dart';
 
-/// Records a whole reading attempt to an audio file and sends it to the
-/// custom pronunciation-check backend for grading, replacing on-device
-/// speech recognition entirely — recognition and word-level scoring both
-/// happen server-side (Whisper).
+/// Records short audio chunks and grades each one in real time over the
+/// pronunciation-check WebSocket, replacing on-device speech recognition
+/// entirely — recognition and word-level scoring both happen server-side
+/// (Whisper).
 ///
-/// Unlike a live streaming recognizer there is no incremental feedback:
-/// [stopRecordingAndCheck] only resolves once the whole page has been
-/// recorded, uploaded, and graded.
+/// One connection is kept open for a whole reading session: [connect] opens
+/// it, each [checkPronunciation] call sends one chunk and waits for its
+/// matching `result` message, and [disconnect] closes it. Chunk boundaries
+/// themselves are [startChunk]/[stopChunk]/[cancelChunk], driven by
+/// [BookController]'s 5-second loop.
 class PronunciationCheckService {
-  static const _baseUrl = 'https://raven-prissy-obstinate.ngrok-free.dev';
-  static const _checkPath = '/api/v1/pronunciation/check';
+  static const _wsUrl =
+      'wss://raven-prissy-obstinate.ngrok-free.dev/ws/v1/pronunciation/check';
 
   final AudioRecorder _recorder = AudioRecorder();
+
+  WebSocketChannel? _channel;
+  StreamSubscription? _subscription;
+  Completer<PronunciationCheckResult>? _pendingResult;
 
   bool _isRecording = false;
 
@@ -30,16 +35,67 @@ class PronunciationCheckService {
 
   bool get isRecording => _isRecording;
 
+  // ============================================================
+  // WEBSOCKET CONNECTION
+  // ============================================================
+
+  /// Opens the WebSocket connection. Safe to call repeatedly — a no-op once
+  /// already connected.
+  Future<void> connect() async {
+    if (_channel != null) return;
+
+    final channel = WebSocketChannel.connect(Uri.parse(_wsUrl));
+    await channel.ready;
+
+    _channel = channel;
+    _subscription = channel.stream.listen(
+      _handleMessage,
+      onDone: () => _channel = null,
+      onError: (Object _) => _channel = null,
+    );
+  }
+
+  Future<void> disconnect() async {
+    await _subscription?.cancel();
+    _subscription = null;
+
+    await _channel?.sink.close();
+    _channel = null;
+
+    _pendingResult?.completeError(StateError('Connection closed'));
+    _pendingResult = null;
+  }
+
+  void _handleMessage(dynamic message) {
+    final data = jsonDecode(message as String) as Map<String, dynamic>;
+
+    switch (data['type']) {
+      case 'result':
+        _pendingResult?.complete(PronunciationCheckResult.fromJson(data));
+        _pendingResult = null;
+      case 'error':
+        _pendingResult?.completeError(
+          StateError(data['message']?.toString() ?? 'Unknown server error'),
+        );
+        _pendingResult = null;
+      // 'ready', 'status', 'pong' carry no data this service needs to act on.
+    }
+  }
+
+  // ============================================================
+  // AUDIO CHUNK RECORDING
+  // ============================================================
+
   /// Starts capturing mic audio to a temp `.m4a` file. Safe to call only
   /// when not already recording.
-  Future<void> startRecording() async {
+  Future<void> startChunk() async {
     if (_isRecording) return;
     if (!await hasPermission()) return;
 
     final dir = await getTemporaryDirectory();
     final path = p.join(
       dir.path,
-      'reading_${DateTime.now().millisecondsSinceEpoch}.m4a',
+      'chunk_${DateTime.now().microsecondsSinceEpoch}.m4a',
     );
 
     await _recorder.start(
@@ -49,24 +105,52 @@ class PronunciationCheckService {
     _isRecording = true;
   }
 
-  /// Stops recording and uploads the captured audio for grading against
-  /// [expectedText]. Returns `null` if nothing was recorded.
-  Future<PronunciationCheckResult?> stopRecordingAndCheck({
-    required String expectedText,
-  }) async {
+  /// Stops the current chunk and returns its file path, or `null` if
+  /// nothing was recording.
+  Future<String?> stopChunk() async {
     if (!_isRecording) return null;
     _isRecording = false;
+    return _recorder.stop();
+  }
 
-    final path = await _recorder.stop();
-    if (path == null) return null;
+  /// Stops and discards the current chunk without uploading it.
+  Future<void> cancelChunk() async {
+    if (!_isRecording) return;
+    _isRecording = false;
+    await _recorder.cancel();
+  }
 
+  // ============================================================
+  // GRADING
+  // ============================================================
+
+  /// Sends [audioFilePath] (base64-encoded, per the WebSocket protocol) for
+  /// grading against [expectedText] and waits for the matching `result`
+  /// message. The local audio file is deleted afterward either way.
+  ///
+  /// Requests are sent one at a time by [BookController] — the next chunk
+  /// isn't recorded until this resolves — so there's never more than one
+  /// pending result to track.
+  Future<PronunciationCheckResult> checkPronunciation({
+    required String expectedText,
+    required String audioFilePath,
+  }) async {
     try {
-      return await _checkPronunciation(
-        expectedText: expectedText,
-        audioFilePath: path,
-      );
+      await connect();
+
+      final bytes = await File(audioFilePath).readAsBytes();
+      final completer = Completer<PronunciationCheckResult>();
+      _pendingResult = completer;
+
+      _channel!.sink.add(jsonEncode({
+        'expected_word': expectedText,
+        'filename': p.basename(audioFilePath),
+        'audio_base64': base64Encode(bytes),
+      }));
+
+      return await completer.future.timeout(const Duration(seconds: 30));
     } finally {
-      unawaited(_deleteQuietly(path));
+      unawaited(_deleteQuietly(audioFilePath));
     }
   }
 
@@ -76,47 +160,8 @@ class PronunciationCheckService {
     } catch (_) {}
   }
 
-  /// Discards the in-progress recording without uploading it.
-  Future<void> cancelRecording() async {
-    if (!_isRecording) return;
-    _isRecording = false;
-
-    await _recorder.cancel();
-  }
-
-  Future<PronunciationCheckResult> _checkPronunciation({
-    required String expectedText,
-    required String audioFilePath,
-  }) async {
-    final uri = Uri.parse('$_baseUrl$_checkPath').replace(
-      queryParameters: {'expected_word': expectedText},
-    );
-
-    final request = http.MultipartRequest('POST', uri)
-      ..headers['accept'] = 'application/json'
-      ..files.add(
-        await http.MultipartFile.fromPath(
-          'audio',
-          audioFilePath,
-          contentType: MediaType('audio', 'x-m4a'),
-        ),
-      );
-
-    final streamedResponse = await request.send();
-    final response = await http.Response.fromStream(streamedResponse);
-
-    if (response.statusCode != 200) {
-      throw StateError(
-        'Pronunciation check failed: HTTP ${response.statusCode} '
-        '${response.body}',
-      );
-    }
-
-    final json = jsonDecode(response.body) as Map<String, dynamic>;
-    return PronunciationCheckResult.fromJson(json);
-  }
-
   void dispose() {
     _recorder.dispose();
+    disconnect();
   }
 }
