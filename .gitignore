@@ -46,3 +46,6 @@ app.*.map.json
 
 # FVM Version Cache
 .fvm/
+
+# Azure Speech credentials — never commit these.
+lib/core/config/azure_speech_secrets.dart

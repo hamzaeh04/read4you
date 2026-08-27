@@ -44,11 +44,7 @@ dependencies:
   intl: ^0.20.3
   internet_connection_checker: ^3.0.1
   page_flip: ^0.2.5+1
-  record: ^7.1.1
-  path_provider: ^2.1.6
-  path: ^1.9.1
   http: ^1.6.0
-  web_socket_channel: ^3.0.1
   flutter_tts: ^4.2.2
 
 dev_dependencies:

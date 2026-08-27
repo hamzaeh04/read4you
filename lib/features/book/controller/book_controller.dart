@@ -1,28 +1,16 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 
-import '../../../core/services/speech/pronunciation_check_result.dart';
-import '../../../core/services/speech/pronunciation_check_service.dart';
+import '../../../core/services/speech/azure_pronunciation_service.dart';
 
 class BookController extends GetxController {
-  BookController(this._pronunciationCheck);
+  BookController(this._azure);
 
-  final PronunciationCheckService _pronunciationCheck;
-
-  static const _chunkDuration = Duration(seconds: 5);
-
-  /// Extra time given only to the very first chunk of a listening session.
-  /// Tapping the mic and actually starting to read isn't instant — between
-  /// reaction time and the recorder's own warm-up, the first word often
-  /// wasn't fully captured before a plain 5-second window closed, so it
-  /// came back wrong through no fault of the reader.
-  static const _firstChunkGrace = Duration(seconds: 2);
+  final AzurePronunciationService _azure;
 
   bool isListening = false;
-
-  /// True while a just-recorded chunk is being uploaded and graded.
-  bool isChecking = false;
 
   // ============================================================
   // READING STATE
@@ -36,8 +24,8 @@ class BookController extends GetxController {
 
   /// Index of the first word that hasn't been confirmed correct yet — the
   /// word the reader needs to get right before anything past it is
-  /// checked. A chunk graded wrong at this word leaves it here; the next
-  /// chunk is graded against the same word again.
+  /// checked. A word graded wrong here leaves it in place; the next
+  /// recognized utterance is checked against the same word again.
   int currentWordIndex = 0;
 
   /// Words that were pronounced correctly.
@@ -46,22 +34,36 @@ class BookController extends GetxController {
   /// Current word was pronounced incorrectly.
   final Set<int> wrongWords = {};
 
-  /// Called when the API reports every word has been read correctly.
+  /// Called when every word on the page has been read correctly.
   Function()? onPageCompleted;
 
-  Completer<void>? _chunkWaitCompleter;
+  /// Words tentatively highlighted, directly on the book text, from
+  /// Azure's live partial transcript for the utterance still being
+  /// spoken — updates continuously as the reader talks, well before that
+  /// utterance is graded. Never authoritative: as soon as the real graded
+  /// result for this stretch comes back, those indices move into
+  /// [correctWords]/[wrongWords] and this set is cleared and recomputed
+  /// from [currentWordIndex] onward for whatever's next.
+  ///
+  /// Unlike the earlier on-device live-preview attempt, this carries no
+  /// mic-conflict risk: the partial text comes from the exact same Azure
+  /// recognizer session already recording for real, not a second
+  /// competing one.
+  final Set<int> tentativeWords = {};
 
   // ============================================================
   // START / STOP LISTENING
   // ============================================================
 
-  /// Starts a continuous loop of 5-second recording chunks: record, grade
-  /// against whatever text is still expected from [currentWordIndex]
-  /// onward, and repeat — until [stopListening] is called or the page is
-  /// completed.
+  /// Starts real-time streaming recognition for the whole remaining page:
+  /// the native Azure Speech SDK records continuously and decides on its
+  /// own, from natural pauses in speech, when one utterance ends and the
+  /// next begins — there's no fixed-duration chunking on the Dart side at
+  /// all. Each completed utterance arrives as an [AzureFinalResult] and is
+  /// applied via [_applyResult] the moment it's ready.
   ///
-  /// Each chunk's result only ever extends or corrects what came before —
-  /// [correctWords]/[wrongWords] are never wiped by a later response, so an
+  /// Each result only ever extends or corrects what came before —
+  /// [correctWords]/[wrongWords] are never wiped by a later one, so an
   /// earlier line's coloring survives while later lines are still being
   /// read.
   Future<void> startListening() async {
@@ -74,99 +76,123 @@ class BookController extends GetxController {
 
     if (currentWordIndex >= words.length) return;
 
-    if (!await _pronunciationCheck.hasPermission()) {
-      print('Microphone permission not granted');
-      return;
-    }
-
     isListening = true;
     update();
 
-    // Burns the recorder's encoder/writer setup latency on a throwaway
-    // clip before the real first chunk starts — see
-    // [PronunciationCheckService.warmUp]. Must finish before
-    // _runChunkLoop's first startChunk(), since both use the same
-    // recorder.
-    await _pronunciationCheck.warmUp();
-    if (!isListening) return;
-
-    unawaited(_runChunkLoop());
+    try {
+      await _azure.start(
+        referenceText: words.join(' '),
+        onEvent: _handleEvent,
+      );
+    } catch (e) {
+      print('Failed to start Azure pronunciation streaming: $e');
+      isListening = false;
+      update();
+    }
   }
 
-  Future<void> _runChunkLoop() async {
-    var isFirstChunk = true;
-
-    while (isListening && currentWordIndex < words.length) {
-      // Start capturing audio before anything else — not even the
-      // WebSocket connection. checkPronunciation() connects lazily the
-      // first time a chunk is actually ready to grade (several seconds
-      // from now), so it never delays when recording actually begins. It
-      // used to be awaited right here, which meant the mic didn't start
-      // until the connection handshake finished.
-      await _pronunciationCheck.startChunk();
-      await _waitForChunkWindow(
-        isFirstChunk ? _chunkDuration + _firstChunkGrace : _chunkDuration,
-      );
-      isFirstChunk = false;
-
-      if (!isListening) {
-        await _pronunciationCheck.cancelChunk();
-        break;
-      }
-
-      final path = await _pronunciationCheck.stopChunk();
-      if (path == null) continue;
-
-      isChecking = true;
-      update();
-
-      try {
-        final expectedText = words.sublist(currentWordIndex).join(' ');
-        final result = await _pronunciationCheck.checkPronunciation(
-          expectedText: expectedText,
-          audioFilePath: path,
+  void _handleEvent(AzureRecognitionEvent event) {
+    switch (event) {
+      case AzureFinalResult():
+        print('Recognized: ${event.text}');
+        print(
+          'Accuracy: ${event.accuracyScore}, Fluency: ${event.fluencyScore}, '
+          'Pronunciation: ${event.pronunciationScore}, '
+          'Completeness: ${event.completenessScore}, '
+          'Prosody: ${event.prosodyScore}',
         );
-        _applyResult(result);
-      } catch (e) {
-        print('Pronunciation check failed: $e');
-      } finally {
-        isChecking = false;
-        update();
+        _applyResult(event);
+      case AzurePartialResult():
+        _updateTentativeMatch(event.text);
+      case AzureErrorEvent():
+        print('Azure pronunciation streaming error: ${event.message}');
+    }
+  }
+
+  /// Recomputes [tentativeWords] from [currentWordIndex] onward against
+  /// Azure's growing partial transcript for the in-progress utterance — a
+  /// consecutive prefix of expected words found, in order, in what's been
+  /// heard so far. Purely a live guess: it never touches
+  /// [currentWordIndex]/[correctWords]/[wrongWords], only the graded
+  /// [AzureFinalResult] does that.
+  ///
+  /// Partial events can fire many times a second, often without shifting
+  /// which words actually match (e.g. the trailing in-progress word
+  /// changing shape without crossing a match boundary yet) — rebuilding
+  /// the whole page's text on every single one is exactly the kind of
+  /// wasted work that was showing up as dropped frames, and the jank from
+  /// that was itself making updates feel slower to land on screen. So the
+  /// new set is only actually applied — and only then does [update] run —
+  /// when it's different from what's already showing.
+  void _updateTentativeMatch(String liveText) {
+    final matched = <int>{};
+
+    if (currentWordIndex < words.length) {
+      final spokenWords = liveText
+          .toLowerCase()
+          .split(RegExp(r'\s+'))
+          .where((w) => w.trim().isNotEmpty)
+          .map(_cleanWord)
+          .toList();
+
+      var spokenPointer = 0;
+      var wordPointer = currentWordIndex;
+
+      while (wordPointer < words.length && spokenPointer < spokenWords.length) {
+        final expected = _cleanWord(words[wordPointer]);
+        final matchIndex = spokenWords.indexOf(expected, spokenPointer);
+
+        if (matchIndex == -1) break;
+
+        matched.add(wordPointer);
+        spokenPointer = matchIndex + 1;
+        wordPointer++;
       }
     }
 
-    await _pronunciationCheck.disconnect();
+    if (setEquals(matched, tentativeWords)) return;
 
-    isListening = false;
+    tentativeWords
+      ..clear()
+      ..addAll(matched);
     update();
   }
 
-  /// Waits out one chunk's recording window, or returns immediately if
-  /// [stopListening] completes it early.
-  Future<void> _waitForChunkWindow(Duration duration) async {
-    final completer = Completer<void>();
-    _chunkWaitCompleter = completer;
+  String _cleanWord(String word) =>
+      word.toLowerCase().replaceAll(RegExp(r"[^\w']"), '').trim();
 
-    Timer(duration, () {
-      if (!completer.isCompleted) completer.complete();
-    });
-
-    await completer.future;
-    _chunkWaitCompleter = null;
-  }
-
-  /// Applies one chunk's graded words, starting at [currentWordIndex]:
-  /// consumes a correct prefix (advancing the pointer and marking each
-  /// green), then stops at the first incorrect word — marking it red
-  /// without touching anything past it — since that word must be
-  /// re-attempted before validation can move on.
-  void _applyResult(PronunciationCheckResult result) {
-    print('Transcript: ${result.transcript}');
-
+  /// Applies one completed utterance's graded words, starting at
+  /// [currentWordIndex]: consumes a correct prefix (advancing the pointer
+  /// and marking each green), then stops at the first incorrect word —
+  /// marking it red without touching anything past it — since that word
+  /// must be re-attempted before validation can move on.
+  ///
+  /// Azure's per-word `errorType` only scores how well *whatever was said*
+  /// was pronounced — in continuous recognition mode it does not verify
+  /// that word is actually the one expected at this position (Microsoft's
+  /// own docs: continuous mode doesn't return Insertion/Omission the way
+  /// single-utterance mode does). Trusting position and `errorType` alone
+  /// meant saying a completely different word that happened to be spoken
+  /// clearly — e.g. "dance" instead of "singing" — got marked correct,
+  /// since Azure was only reporting that "dance" was pronounced well, not
+  /// that it matched "singing". So each entry is only accepted if the
+  /// recognized word text itself matches the expected word *and* Azure
+  /// says it was pronounced correctly — either check failing marks it
+  /// wrong.
+  void _applyResult(AzureFinalResult result) {
     for (final word in result.words) {
       if (currentWordIndex >= words.length) break;
 
-      if (word.isCorrect) {
+      final expected = _cleanWord(words[currentWordIndex]);
+      final spoken = _cleanWord(word.word);
+      final textMatches = spoken == expected;
+
+      print(
+        'Expected "$expected", heard "$spoken" '
+        '(textMatch: $textMatches, azureCorrect: ${word.isCorrect})',
+      );
+
+      if (textMatches && word.isCorrect) {
         correctWords.add(currentWordIndex);
         wrongWords.remove(currentWordIndex);
         currentWordIndex++;
@@ -176,6 +202,10 @@ class BookController extends GetxController {
       }
     }
 
+    // The real, authoritative result for this stretch just landed — any
+    // live guess covering it is stale now, whether it agreed or not.
+    tentativeWords.clear();
+
     update();
 
     if (currentWordIndex >= words.length) {
@@ -184,23 +214,23 @@ class BookController extends GetxController {
     }
   }
 
-  /// Ends the chunk loop — immediately if it's mid-wait, otherwise after
-  /// the in-flight chunk finishes grading — without discarding any
-  /// progress already recorded in [correctWords]/[wrongWords].
   Future<void> stopListening() async {
     if (!isListening) return;
 
     isListening = false;
-    _endChunkWait();
-
+    tentativeWords.clear();
     update();
-  }
 
-  void _endChunkWait() {
-    final waiter = _chunkWaitCompleter;
-    if (waiter != null && !waiter.isCompleted) {
-      waiter.complete();
-    }
+    await _azure.stop();
+
+    // Only *after* the previous session has actually finished tearing
+    // down: get a fresh connection warming up in the background so the
+    // next tap doesn't pay the connection-setup latency again. This is a
+    // separate, unawaited call rather than something [_azure.stop] itself
+    // does internally — building a new native recognizer on top of one
+    // still mid-teardown was contending for the mic/audio session and
+    // made the stop button itself feel slow/unreliable.
+    unawaited(_azure.warmUp());
   }
 
   // ============================================================
@@ -219,10 +249,16 @@ class BookController extends GetxController {
 
     correctWords.clear();
     wrongWords.clear();
+    tentativeWords.clear();
 
     update();
 
     print('Loaded ${words.length} words');
+
+    // Get the Azure connection warming up now, while the reader is still
+    // looking at the page — by the time they tap the mic, [startListening]
+    // can reuse an already-open connection instead of waiting on one.
+    unawaited(_azure.warmUp());
   }
 
   // ============================================================
@@ -232,10 +268,7 @@ class BookController extends GetxController {
   @override
   void onClose() {
     isListening = false;
-    _endChunkWait();
-
-    _pronunciationCheck.cancelChunk();
-    _pronunciationCheck.dispose();
+    _azure.stop();
 
     super.onClose();
   }
