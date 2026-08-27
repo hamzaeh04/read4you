@@ -86,6 +86,44 @@ class PronunciationCheckService {
   // AUDIO CHUNK RECORDING
   // ============================================================
 
+  /// Records and immediately discards a very short throwaway clip.
+  ///
+  /// The first `start()` in a session has real setup latency below the
+  /// point where our Dart code can see it: the native AAC encoder and
+  /// MP4 writer both initialize *after* AudioRecord itself reports
+  /// running, and audio that arrives before that setup finishes doesn't
+  /// make it into the file. In practice this ate the reader's first
+  /// couple of words no matter how early they started talking. Burning
+  /// that setup cost on a disposable clip here means the real first
+  /// chunk is always the recorder's *second* start(), which doesn't have
+  /// this delay.
+  ///
+  /// Must be awaited before the first real [startChunk] — it uses the same
+  /// recorder, so the two can't run concurrently.
+  Future<void> warmUp() async {
+    if (!await hasPermission()) return;
+
+    try {
+      final dir = await getTemporaryDirectory();
+      final path = p.join(
+        dir.path,
+        'warmup_${DateTime.now().microsecondsSinceEpoch}.m4a',
+      );
+
+      await _recorder.start(
+        const RecordConfig(encoder: AudioEncoder.aacLc),
+        path: path,
+      );
+      await Future.delayed(const Duration(milliseconds: 600));
+      await _recorder.stop();
+
+      unawaited(_deleteQuietly(path));
+    } catch (_) {
+      // If warm-up itself fails, just proceed — the real first chunk still
+      // gets attempted as normal, only without this head start.
+    }
+  }
+
   /// Starts capturing mic audio to a temp `.m4a` file. Safe to call only
   /// when not already recording.
   Future<void> startChunk() async {

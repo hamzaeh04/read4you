@@ -82,22 +82,27 @@ class BookController extends GetxController {
     isListening = true;
     update();
 
+    // Burns the recorder's encoder/writer setup latency on a throwaway
+    // clip before the real first chunk starts — see
+    // [PronunciationCheckService.warmUp]. Must finish before
+    // _runChunkLoop's first startChunk(), since both use the same
+    // recorder.
+    await _pronunciationCheck.warmUp();
+    if (!isListening) return;
+
     unawaited(_runChunkLoop());
   }
 
   Future<void> _runChunkLoop() async {
-    try {
-      await _pronunciationCheck.connect();
-    } catch (e) {
-      print('Failed to connect to pronunciation check server: $e');
-      isListening = false;
-      update();
-      return;
-    }
-
     var isFirstChunk = true;
 
     while (isListening && currentWordIndex < words.length) {
+      // Start capturing audio before anything else — not even the
+      // WebSocket connection. checkPronunciation() connects lazily the
+      // first time a chunk is actually ready to grade (several seconds
+      // from now), so it never delays when recording actually begins. It
+      // used to be awaited right here, which meant the mic didn't start
+      // until the connection handshake finished.
       await _pronunciationCheck.startChunk();
       await _waitForChunkWindow(
         isFirstChunk ? _chunkDuration + _firstChunkGrace : _chunkDuration,
