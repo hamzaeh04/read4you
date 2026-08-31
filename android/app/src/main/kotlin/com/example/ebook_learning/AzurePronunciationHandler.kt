@@ -6,7 +6,6 @@ import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
 import androidx.core.content.ContextCompat
-import com.microsoft.cognitiveservices.speech.Connection
 import com.microsoft.cognitiveservices.speech.PronunciationAssessmentConfig
 import com.microsoft.cognitiveservices.speech.PronunciationAssessmentGradingSystem
 import com.microsoft.cognitiveservices.speech.PronunciationAssessmentGranularity
@@ -18,6 +17,9 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.net.URI
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * Bridges Flutter to the Azure Cognitive Services Speech SDK for real-time,
@@ -35,21 +37,19 @@ class AzurePronunciationHandler(
 ) : MethodChannel.MethodCallHandler, EventChannel.StreamHandler {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    // Flutter delivers MethodChannel calls on the platform (UI) thread by
+    // default. Constructing/closing a SpeechRecognizer is real, sometimes
+    // slow native + network work — running it there froze the whole app
+    // ("Skipped N frames", the mic button appearing to not respond). This
+    // single background thread also serializes every start/stop so two of
+    // them can never run concurrently and race for the mic/audio session,
+    // which was independently causing overlapping recognizer instances to
+    // pile up.
+    private val executor: ExecutorService = Executors.newSingleThreadExecutor()
+
     private var eventSink: EventChannel.EventSink? = null
     private var recognizer: SpeechRecognizer? = null
-
-    // A recognizer created and connected ahead of time, before the reader
-    // has actually tapped the mic. Establishing the TLS/WebSocket
-    // connection to the Speech Service is what makes the *first* utterance
-    // of a session noticeably slower than the ones that follow it — once
-    // the socket is up, recognition itself is fast. Opening that
-    // connection early and reusing this exact recognizer in [start] hides
-    // that latency behind whatever the reader was doing before they tapped
-    // the mic (reading the page, deciding to start, etc).
-    private var warmRecognizer: SpeechRecognizer? = null
-    private var warmConnection: Connection? = null
-    private var warmEndpoint: String? = null
-    private var warmApiKey: String? = null
 
     override fun onListen(arguments: Any?, sink: EventChannel.EventSink) {
         eventSink = sink
@@ -61,66 +61,23 @@ class AzurePronunciationHandler(
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
-            "warmUp" -> {
-                val endpoint = call.argument<String>("endpoint") ?: ""
-                val apiKey = call.argument<String>("apiKey") ?: ""
-                warmUp(endpoint, apiKey)
-                result.success(null)
-            }
             "start" -> {
                 val referenceText = call.argument<String>("referenceText") ?: ""
                 val endpoint = call.argument<String>("endpoint") ?: ""
                 val apiKey = call.argument<String>("apiKey") ?: ""
-                start(referenceText, endpoint, apiKey)
-                result.success(null)
+                executor.execute {
+                    start(referenceText, endpoint, apiKey)
+                    mainHandler.post { result.success(null) }
+                }
             }
             "stop" -> {
-                stop()
-                result.success(null)
+                executor.execute {
+                    stop()
+                    mainHandler.post { result.success(null) }
+                }
             }
             else -> result.notImplemented()
         }
-    }
-
-    /**
-     * Creates a recognizer against [endpoint]/[apiKey] and opens its
-     * connection immediately, without starting recognition or touching the
-     * microphone. Safe to call speculatively (e.g. as soon as a page is
-     * loaded, well before the reader taps the mic) — [start] will pick up
-     * this exact recognizer if it's still around and still matches.
-     */
-    private fun warmUp(endpoint: String, apiKey: String) {
-        if (warmRecognizer != null && warmEndpoint == endpoint && warmApiKey == apiKey) {
-            return
-        }
-
-        closeWarm()
-
-        try {
-            val reco = SpeechRecognizer(buildSpeechConfig(endpoint, apiKey), "en-US")
-            val connection = Connection.fromRecognizer(reco)
-            connection.openConnection(true)
-
-            warmRecognizer = reco
-            warmConnection = connection
-            warmEndpoint = endpoint
-            warmApiKey = apiKey
-        } catch (_: Exception) {
-            // Best-effort — start() falls back to creating its own
-            // recognizer if no warm one is available.
-            closeWarm()
-        }
-    }
-
-    private fun closeWarm() {
-        warmConnection?.close()
-        warmConnection = null
-
-        warmRecognizer?.close()
-        warmRecognizer = null
-
-        warmEndpoint = null
-        warmApiKey = null
     }
 
     private fun buildSpeechConfig(endpoint: String, apiKey: String): SpeechConfig {
@@ -136,6 +93,15 @@ class AzurePronunciationHandler(
         return speechConfig
     }
 
+    // Runs on [executor]. Always constructs a fresh recognizer — there was
+    // previously a "warm" recognizer pre-built ahead of time to hide
+    // connection-setup latency, but building a SpeechRecognizer turns out
+    // to open the AudioRecord handle on the mic immediately, well before
+    // recognition actually starts. Pre-building one ahead of the reader
+    // tapping the mic meant a second live audio-session claim sitting
+    // around contending with whatever session was already active, which
+    // is what produced the stuck-mic/ANR behaviour. Simplicity and
+    // reliability win here over shaving latency off the first utterance.
     private fun start(referenceText: String, endpoint: String, apiKey: String) {
         stop()
 
@@ -152,19 +118,7 @@ class AzurePronunciationHandler(
         }
 
         try {
-            val reusingWarm = warmRecognizer != null && warmEndpoint == endpoint && warmApiKey == apiKey
-            val reco = if (reusingWarm) {
-                warmRecognizer!!
-            } else {
-                closeWarm()
-                SpeechRecognizer(buildSpeechConfig(endpoint, apiKey), "en-US")
-            }
-            if (reusingWarm) {
-                warmRecognizer = null
-                warmConnection = null
-                warmEndpoint = null
-                warmApiKey = null
-            }
+            val reco = SpeechRecognizer(buildSpeechConfig(endpoint, apiKey), "en-US")
 
             val pronunciationConfig = PronunciationAssessmentConfig(
                 referenceText,
@@ -216,6 +170,15 @@ class AzurePronunciationHandler(
                 )
             }
 
+            // Fires once the session with the service has genuinely begun
+            // — the real signal that recognition is live, as opposed to a
+            // guess at how long connecting takes. The Dart/UI side uses
+            // this instead of a fixed timer to know when it's actually
+            // safe to let the reader start talking.
+            reco.sessionStarted.addEventListener { _, _ ->
+                emit(mapOf("type" to "started"))
+            }
+
             recognizer = reco
             reco.startContinuousRecognitionAsync()
         } catch (e: Exception) {
@@ -228,34 +191,31 @@ class AzurePronunciationHandler(
         }
     }
 
+    // Runs on [executor]. Waits for the SDK to actually acknowledge the
+    // stop before closing — closing while stopContinuousRecognitionAsync()
+    // is still in flight is what produced the SDK's own "Timeout while
+    // waiting for service to stop" error and left the mic/audio session in
+    // a bad state for whatever recognizer came next. Bounded so a stop
+    // that never acknowledges can't hang the mic button forever.
     private fun stop() {
         val reco = recognizer ?: return
         recognizer = null
 
         try {
-            reco.stopContinuousRecognitionAsync()
+            reco.stopContinuousRecognitionAsync().get(5, TimeUnit.SECONDS)
         } catch (_: Exception) {
-            // Already stopped/disposed — nothing to do.
+            // Didn't settle cleanly in time — still proceed to close below
+            // so the recognizer isn't leaked forever.
         }
 
         try {
             reco.close()
         } catch (_: Exception) {
-            // The recognizer can still be mid async-start/stop internally
-            // when this runs (e.g. start() was called again quickly, or
-            // the previous startContinuousRecognitionAsync() never
-            // settled because the mic failed to open) — close() throws in
-            // that case, but we've already dropped our own reference to
-            // it above, so it's safe to just swallow this rather than
-            // crash the method call.
+            // Already stopped/disposed, or close() itself hit an internal
+            // race — we've already dropped our own reference above, so
+            // it's safe to just swallow this rather than crash the method
+            // call.
         }
-
-        // Deliberately NOT re-warming a connection here: constructing a new
-        // SpeechRecognizer right on top of one that's still mid-teardown
-        // can contend with it for the mic/audio session, which showed up
-        // as the stop button being slow/unreliable to actually silence the
-        // mic. The Dart side calls warmUp() again as its own decoupled
-        // follow-up call once this method call has fully returned, instead.
     }
 
     private fun emit(payload: Map<String, Any?>) {
@@ -265,8 +225,7 @@ class AzurePronunciationHandler(
     }
 
     fun dispose() {
-        stop()
-        closeWarm()
+        executor.execute { stop() }
         eventSink = null
     }
 }

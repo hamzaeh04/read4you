@@ -12,6 +12,29 @@ class BookController extends GetxController {
 
   bool isListening = false;
 
+  /// Whether the mic has ever been started in this reading session. The
+  /// very first tap pays Azure's TLS/auth handshake cost — a few real
+  /// seconds — before recognition actually starts; the view uses this to
+  /// show a countdown only that first time, since every later tap in the
+  /// same session is presumably a warm-enough network (DNS/TLS caches)
+  /// that a forced wait would just be friction.
+  bool hasListenedBefore = false;
+
+  /// True for the whole span of a [startListening]/[stopListening] call,
+  /// from the moment it commits to acting until the native side has
+  /// actually finished. A rapid repeat tap (mic, reset, or the "hear it"
+  /// dialog's own pause/resume) landing inside that window used to start
+  /// tearing down a session the native side hadn't finished setting up
+  /// yet, and vice versa — two native sessions briefly fighting over the
+  /// mic, which is what was showing up as "Timeout while waiting for
+  /// service to stop" and repeated AudioRecord churn. Both methods refuse
+  /// to start a new transition while this is true, so at most one native
+  /// start/stop is ever in flight at a time. Exposed read-only so the view
+  /// can visibly disable its controls for the same window instead of
+  /// taps just silently doing nothing.
+  bool _transitioning = false;
+  bool get isTransitioning => _transitioning;
+
   // ============================================================
   // READING STATE
   // ============================================================
@@ -36,6 +59,12 @@ class BookController extends GetxController {
 
   /// Called when every word on the page has been read correctly.
   Function()? onPageCompleted;
+
+  /// Called when the native side's `sessionStarted` event confirms
+  /// recognition is genuinely live — see [AzureStartedEvent]. The view
+  /// uses this to know when it's actually safe to let the reader start
+  /// talking, instead of guessing with a fixed timer.
+  Function()? onStarted;
 
   /// Words tentatively highlighted, directly on the book text, from
   /// Azure's live partial transcript for the utterance still being
@@ -67,7 +96,7 @@ class BookController extends GetxController {
   /// earlier line's coloring survives while later lines are still being
   /// read.
   Future<void> startListening() async {
-    if (isListening) return;
+    if (_transitioning || isListening) return;
 
     if (words.isEmpty) {
       print('No book words loaded.');
@@ -76,7 +105,9 @@ class BookController extends GetxController {
 
     if (currentWordIndex >= words.length) return;
 
+    _transitioning = true;
     isListening = true;
+    hasListenedBefore = true;
     update();
 
     try {
@@ -87,6 +118,8 @@ class BookController extends GetxController {
     } catch (e) {
       print('Failed to start Azure pronunciation streaming: $e');
       isListening = false;
+    } finally {
+      _transitioning = false;
       update();
     }
   }
@@ -106,7 +139,32 @@ class BookController extends GetxController {
         _updateTentativeMatch(event.text);
       case AzureErrorEvent():
         print('Azure pronunciation streaming error: ${event.message}');
+        _handleStreamingError(event.message);
+      case AzureStartedEvent():
+        onStarted?.call();
     }
+  }
+
+  /// Most streaming errors mean the *current* session has effectively
+  /// died — confirmed live: after Azure's own "due to service inactivity,
+  /// the client buffer exceeded maximum size" error, a real session
+  /// produced zero further results for the rest of it, while
+  /// [isListening] stayed stuck true with no way for the reader to tell
+  /// anything was wrong (the mic just looked permanently "listening").
+  /// So this reactively stops listening — the reader sees the mic
+  /// honestly return to idle and can tap it again to start a fresh
+  /// session, instead of being stuck watching a button that looks live
+  /// but silently isn't doing anything anymore.
+  ///
+  /// Deliberately excluded: "Timeout while waiting for service to stop",
+  /// which is emitted by a *previous*, already-replaced recognizer
+  /// finishing its own teardown late — it can arrive well after a new,
+  /// perfectly healthy session is already active, and reacting to it
+  /// would wrongly kill that new session instead of a dead one.
+  void _handleStreamingError(String message) {
+    if (!isListening) return;
+    if (message.contains('Timeout while waiting for service to stop')) return;
+    unawaited(stopListening());
   }
 
   /// Recomputes [tentativeWords] from [currentWordIndex] onward against
@@ -175,24 +233,55 @@ class BookController extends GetxController {
   /// meant saying a completely different word that happened to be spoken
   /// clearly — e.g. "dance" instead of "singing" — got marked correct,
   /// since Azure was only reporting that "dance" was pronounced well, not
-  /// that it matched "singing". So each entry is only accepted if the
-  /// recognized word text itself matches the expected word *and* Azure
-  /// says it was pronounced correctly — either check failing marks it
-  /// wrong.
+  /// that it matched "singing".
+  ///
+  /// It also means [result.words] can contain extra entries that aren't in
+  /// the reference text at all — a hesitation sound like "hmm", a false
+  /// start, a quick self-correction — since continuous mode doesn't filter
+  /// those out the way single-utterance mode does. Comparing strictly
+  /// position-by-position meant one of those threw off every word after
+  /// it: the reader's *next* word, read correctly, would land against the
+  /// filler's position instead of the expected word's and fail. So instead
+  /// of requiring the very next recognized entry to be the expected word,
+  /// this searches forward through the rest of this utterance's words for
+  /// it — anything found before that match is skipped as noise rather than
+  /// graded. This mirrors [_updateTentativeMatch]'s live partial-match
+  /// search, so the graded result agrees with what was already shown
+  /// highlighted while the reader was still speaking, instead of
+  /// disagreeing with it once grading catches up. A word is only marked
+  /// wrong when the expected word never turns up anywhere in what's left
+  /// of the utterance — a genuine wrong attempt, not just a word the
+  /// reader hasn't reached yet (that just waits for the next utterance).
   void _applyResult(AzureFinalResult result) {
-    for (final word in result.words) {
-      if (currentWordIndex >= words.length) break;
+    final spoken = result.words;
+    var spokenPointer = 0;
 
+    while (currentWordIndex < words.length && spokenPointer < spoken.length) {
       final expected = _cleanWord(words[currentWordIndex]);
-      final spoken = _cleanWord(word.word);
-      final textMatches = spoken == expected;
+
+      var matchIndex = -1;
+      for (var i = spokenPointer; i < spoken.length; i++) {
+        if (_cleanWord(spoken[i].word) == expected) {
+          matchIndex = i;
+          break;
+        }
+      }
+
+      if (matchIndex == -1) {
+        print('Expected "$expected", not found in rest of utterance');
+        wrongWords.add(currentWordIndex);
+        break;
+      }
+
+      final match = spoken[matchIndex];
+      spokenPointer = matchIndex + 1;
 
       print(
-        'Expected "$expected", heard "$spoken" '
-        '(textMatch: $textMatches, azureCorrect: ${word.isCorrect})',
+        'Expected "$expected", matched "${_cleanWord(match.word)}" '
+        '(azureCorrect: ${match.isCorrect})',
       );
 
-      if (textMatches && word.isCorrect) {
+      if (match.isCorrect) {
         correctWords.add(currentWordIndex);
         wrongWords.remove(currentWordIndex);
         currentWordIndex++;
@@ -215,22 +304,39 @@ class BookController extends GetxController {
   }
 
   Future<void> stopListening() async {
-    if (!isListening) return;
+    if (_transitioning || !isListening) return;
 
+    _transitioning = true;
     isListening = false;
     tentativeWords.clear();
     update();
 
-    await _azure.stop();
+    try {
+      await _azure.stop();
+    } finally {
+      _transitioning = false;
+      update();
+    }
+  }
 
-    // Only *after* the previous session has actually finished tearing
-    // down: get a fresh connection warming up in the background so the
-    // next tap doesn't pay the connection-setup latency again. This is a
-    // separate, unawaited call rather than something [_azure.stop] itself
-    // does internally — building a new native recognizer on top of one
-    // still mid-teardown was contending for the mic/audio session and
-    // made the stop button itself feel slow/unreliable.
-    unawaited(_azure.warmUp());
+  /// Clears this page's reading progress — every word goes back to
+  /// unattempted and [currentWordIndex] returns to the start — without
+  /// touching [words] itself, so the reader can read the same page again
+  /// from scratch. Stops listening first if it's active, since grading an
+  /// in-flight utterance against an index that just changed underneath it
+  /// would be nonsense. Refuses to run mid-transition for the same reason
+  /// [startListening]/[stopListening] do — see [isTransitioning].
+  Future<void> resetPage() async {
+    if (_transitioning) return;
+
+    await stopListening();
+
+    currentWordIndex = 0;
+    correctWords.clear();
+    wrongWords.clear();
+    tentativeWords.clear();
+
+    update();
   }
 
   // ============================================================
@@ -254,11 +360,6 @@ class BookController extends GetxController {
     update();
 
     print('Loaded ${words.length} words');
-
-    // Get the Azure connection warming up now, while the reader is still
-    // looking at the page — by the time they tap the mic, [startListening]
-    // can reuse an already-open connection instead of waiting on one.
-    unawaited(_azure.warmUp());
   }
 
   // ============================================================

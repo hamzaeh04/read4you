@@ -94,6 +94,15 @@ class AzureErrorEvent extends AzureRecognitionEvent {
   final String message;
 }
 
+/// The native session with the service has genuinely begun — recognition
+/// is actually live, not just requested. Fires from the SDK's own
+/// `sessionStarted` event, which lands only once the connection/handshake
+/// has really completed, unlike a fixed timer guessing at how long that
+/// takes.
+class AzureStartedEvent extends AzureRecognitionEvent {
+  const AzureStartedEvent();
+}
+
 /// Streams real-time pronunciation assessment results from Azure AI
 /// Speech via native platform code — see
 /// `android/.../AzurePronunciationHandler.kt` and
@@ -111,27 +120,6 @@ class AzurePronunciationService {
       EventChannel('ebook_learning/azure_pronunciation/events');
 
   StreamSubscription? _subscription;
-
-  /// Creates a recognizer against Azure and opens its network connection
-  /// immediately, without starting recognition or touching the microphone.
-  /// Establishing that connection is what makes the *first* utterance of a
-  /// session noticeably slower than the ones after it — calling this as
-  /// soon as a page is ready to read (well before the reader taps the mic)
-  /// lets [start] pick up an already-open connection instead of paying
-  /// that setup cost right when the reader is waiting on it.
-  ///
-  /// Safe to call speculatively and repeatedly; failures are silently
-  /// ignored since [start] falls back to creating its own connection.
-  Future<void> warmUp() async {
-    try {
-      await _methodChannel.invokeMethod('warmUp', {
-        'endpoint': AzureSpeechSecrets.endpoint,
-        'apiKey': AzureSpeechSecrets.apiKey,
-      });
-    } catch (_) {
-      // Best-effort only.
-    }
-  }
 
   Future<void> start({
     required String referenceText,
@@ -151,6 +139,8 @@ class AzurePronunciationService {
           onEvent(AzureErrorEvent(
             map['message'] as String? ?? 'Unknown error',
           ));
+        case 'started':
+          onEvent(const AzureStartedEvent());
       }
     });
 

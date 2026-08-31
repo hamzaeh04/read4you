@@ -15,18 +15,12 @@ class AzurePronunciationHandler: NSObject, FlutterStreamHandler {
     private var eventSink: FlutterEventSink?
     private var recognizer: SPXSpeechRecognizer?
 
-    // A recognizer created and connected ahead of time, before the reader
-    // has actually tapped the mic. Establishing the TLS/WebSocket
-    // connection to the Speech Service is what makes the *first* utterance
-    // of a session noticeably slower than the ones that follow it — once
-    // the socket is up, recognition itself is fast. Opening that
-    // connection early and reusing this exact recognizer in `start` hides
-    // that latency behind whatever the reader was doing before they tapped
-    // the mic (reading the page, deciding to start, etc).
-    private var warmRecognizer: SPXSpeechRecognizer?
-    private var warmConnection: SPXConnection?
-    private var warmEndpoint: String?
-    private var warmApiKey: String?
+    // Flutter delivers method calls on the main thread by default.
+    // Constructing/stopping a SPXSpeechRecognizer is real, sometimes slow
+    // native + network work — running it there would freeze the app's UI.
+    // This serial queue also ensures a start and a stop can never run
+    // concurrently and race for the mic/audio session.
+    private let queue = DispatchQueue(label: "azure-pronunciation-handler")
 
     func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
         self.eventSink = events
@@ -40,22 +34,20 @@ class AzurePronunciationHandler: NSObject, FlutterStreamHandler {
 
     func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
         switch call.method {
-        case "warmUp":
-            let args = call.arguments as? [String: Any]
-            let endpoint = args?["endpoint"] as? String ?? ""
-            let apiKey = args?["apiKey"] as? String ?? ""
-            warmUp(endpoint: endpoint, apiKey: apiKey)
-            result(nil)
         case "start":
             let args = call.arguments as? [String: Any]
             let referenceText = args?["referenceText"] as? String ?? ""
             let endpoint = args?["endpoint"] as? String ?? ""
             let apiKey = args?["apiKey"] as? String ?? ""
-            start(referenceText: referenceText, endpoint: endpoint, apiKey: apiKey)
-            result(nil)
+            queue.async { [weak self] in
+                self?.start(referenceText: referenceText, endpoint: endpoint, apiKey: apiKey)
+                DispatchQueue.main.async { result(nil) }
+            }
         case "stop":
-            stop()
-            result(nil)
+            queue.async { [weak self] in
+                self?.stop()
+                DispatchQueue.main.async { result(nil) }
+            }
         default:
             result(FlutterMethodNotImplemented)
         }
@@ -75,64 +67,25 @@ class AzurePronunciationHandler: NSObject, FlutterStreamHandler {
         return speechConfig
     }
 
-    /// Creates a recognizer against `endpoint`/`apiKey` and opens its
-    /// connection immediately, without starting recognition or touching the
-    /// microphone. Safe to call speculatively (e.g. as soon as a page is
-    /// loaded, well before the reader taps the mic) — `start` will pick up
-    /// this exact recognizer if it's still around and still matches.
-    private func warmUp(endpoint: String, apiKey: String) {
-        if warmRecognizer != nil, warmEndpoint == endpoint, warmApiKey == apiKey {
-            return
-        }
-
-        closeWarm()
-
-        guard let speechConfig = buildSpeechConfig(endpoint: endpoint, apiKey: apiKey),
-              let reco = try? SPXSpeechRecognizer(speechConfiguration: speechConfig, language: "en-US"),
-              let connection = try? SPXConnection(from: reco) else {
-            closeWarm()
-            return
-        }
-
-        connection.open(true)
-
-        warmRecognizer = reco
-        warmConnection = connection
-        warmEndpoint = endpoint
-        warmApiKey = apiKey
-    }
-
-    private func closeWarm() {
-        warmConnection?.close()
-        warmConnection = nil
-        warmRecognizer = nil
-        warmEndpoint = nil
-        warmApiKey = nil
-    }
-
+    // Runs on [queue]. Always constructs a fresh recognizer — there was
+    // previously a "warm" recognizer pre-built ahead of time to hide
+    // connection-setup latency, but building a SPXSpeechRecognizer turns
+    // out to claim the audio session immediately, well before recognition
+    // actually starts. Pre-building one ahead of the reader tapping the
+    // mic meant a second live audio-session claim sitting around
+    // contending with whatever session was already active, which produced
+    // stuck-mic/hang behaviour. Simplicity and reliability win here over
+    // shaving latency off the first utterance.
     private func start(referenceText: String, endpoint: String, apiKey: String) {
         stop()
 
-        let reusingWarm = warmRecognizer != nil && warmEndpoint == endpoint && warmApiKey == apiKey
-
-        let reco: SPXSpeechRecognizer
-        if reusingWarm, let warmReco = warmRecognizer {
-            reco = warmReco
-            warmRecognizer = nil
-            warmConnection = nil
-            warmEndpoint = nil
-            warmApiKey = nil
-        } else {
-            closeWarm()
-            guard let speechConfig = buildSpeechConfig(endpoint: endpoint, apiKey: apiKey) else {
-                emit(["type": "error", "message": "Failed to create speech config"])
-                return
-            }
-            guard let freshReco = try? SPXSpeechRecognizer(speechConfiguration: speechConfig, language: "en-US") else {
-                emit(["type": "error", "message": "Failed to create recognizer"])
-                return
-            }
-            reco = freshReco
+        guard let speechConfig = buildSpeechConfig(endpoint: endpoint, apiKey: apiKey) else {
+            emit(["type": "error", "message": "Failed to create speech config"])
+            return
+        }
+        guard let reco = try? SPXSpeechRecognizer(speechConfiguration: speechConfig, language: "en-US") else {
+            emit(["type": "error", "message": "Failed to create recognizer"])
+            return
         }
 
         guard let pronunciationConfig = try? SPXPronunciationAssessmentConfiguration(
@@ -176,21 +129,27 @@ class AzurePronunciationHandler: NSObject, FlutterStreamHandler {
             self?.emit(["type": "error", "message": evt.errorDetails ?? "Recognition canceled"])
         }
 
+        // Fires once the session with the service has genuinely begun —
+        // the real signal that recognition is live, as opposed to a guess
+        // at how long connecting takes. The Dart/UI side uses this instead
+        // of a fixed timer to know when it's actually safe to let the
+        // reader start talking.
+        reco.addSessionStartedEventHandler { [weak self] _, _ in
+            self?.emit(["type": "started"])
+        }
+
         recognizer = reco
         try? reco.startContinuousRecognition()
     }
 
+    // Runs on [queue]. `stopContinuousRecognition()` is already the
+    // blocking/synchronous variant, so it waits for the service to
+    // acknowledge the stop before returning — unlike the Android SDK,
+    // there's no separate close() call racing it afterward.
     private func stop() {
         guard let reco = recognizer else { return }
         recognizer = nil
         try? reco.stopContinuousRecognition()
-
-        // Deliberately NOT re-warming a connection here: constructing a new
-        // recognizer right on top of one that's still mid-teardown can
-        // contend with it for the mic/audio session, which showed up as
-        // the stop button being slow/unreliable to actually silence the
-        // mic. The Dart side calls warmUp() again as its own decoupled
-        // follow-up call once this method call has fully returned, instead.
     }
 
     private func emit(_ payload: [String: Any?]) {
@@ -200,8 +159,7 @@ class AzurePronunciationHandler: NSObject, FlutterStreamHandler {
     }
 
     func dispose() {
-        stop()
-        closeWarm()
+        queue.async { [weak self] in self?.stop() }
         eventSink = nil
     }
 }

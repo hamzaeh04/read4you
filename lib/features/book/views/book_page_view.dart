@@ -19,6 +19,13 @@ const _wrongColor = Color(0xFFEF4444);
 const _tentativeColor = Color(0xFF6366F1);
 const _unattemptedColor = Color(0xFF1E293B);
 
+/// Guards [_speakWord] against a rapid double-tap on the "hear it" speaker
+/// button. File-scoped rather than per-widget state because [BookPageView]
+/// is stateless and rebuilt often — a plain top-level flag is the simplest
+/// thing that reliably survives across those rebuilds for the whole app's
+/// single active "hear it" flow.
+bool _isSpeakingWord = false;
+
 class BookPageView extends StatelessWidget {
   final BookPage page;
   final int pageIndex;
@@ -244,18 +251,32 @@ class BookPageView extends StatelessWidget {
   /// own without the reader saying anything. So listening is paused for
   /// exactly the duration of playback (TtsService.speak awaits completion)
   /// and resumed right after, only if it was actually running before.
+  ///
+  /// Guarded by [_isSpeakingWord] against a rapid double-tap on the
+  /// speaker button: without it, a second tap landing while the first
+  /// call is still mid-flight can read [BookController.isListening] as
+  /// already false (the first call already paused it) and skip straight to
+  /// playing the word again, which is how the word ends up spoken twice
+  /// for one tap.
   Future<void> _speakWord(String word) async {
-    final controller = Get.find<BookController>();
-    final wasListening = controller.isListening;
+    if (_isSpeakingWord) return;
+    _isSpeakingWord = true;
 
-    if (wasListening) {
-      await controller.stopListening();
-    }
+    try {
+      final controller = Get.find<BookController>();
+      final wasListening = controller.isListening;
 
-    await Get.find<TtsService>().speak(word);
+      if (wasListening) {
+        await controller.stopListening();
+      }
 
-    if (wasListening) {
-      await controller.startListening();
+      await Get.find<TtsService>().speak(word);
+
+      if (wasListening) {
+        await controller.startListening();
+      }
+    } finally {
+      _isSpeakingWord = false;
     }
   }
 
