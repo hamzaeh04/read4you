@@ -2,26 +2,42 @@ import 'dart:async';
 
 import 'package:get/get.dart';
 
-import '../../../core/services/speech/pronunciation_check_result.dart';
-import '../../../core/services/speech/pronunciation_check_service.dart';
+import '../../../core/services/speech/realtime_pronunciation_service.dart';
 
 class BookController extends GetxController {
-  BookController(this._pronunciationCheck);
+  BookController(this._speech);
 
-  final PronunciationCheckService _pronunciationCheck;
+  final RealtimePronunciationService _speech;
 
-  static const _chunkDuration = Duration(seconds: 5);
+  /// How many trailing "expected" words a single utterance is compared
+  /// against — bounds [_looksLikeGenuineAttempt]'s comparison window so a
+  /// short unrelated sentence can't pass just by coincidentally sharing a
+  /// couple of common words with the *entire rest of the page*.
+  static const _maxWordsPerSegment = 20;
 
-  /// Extra time given only to the very first chunk of a listening session.
-  /// Tapping the mic and actually starting to read isn't instant — between
-  /// reaction time and the recorder's own warm-up, the first word often
-  /// wasn't fully captured before a plain 5-second window closed, so it
-  /// came back wrong through no fault of the reader.
-  static const _firstChunkGrace = Duration(seconds: 2);
+  /// How many extra heard words [_applySegment] will look past a
+  /// mismatch before giving up on the current expected word — tolerates a
+  /// stray filler word or false start in the transcript without treating
+  /// it as a mispronunciation of the next real word.
+  static const _matchLookahead = 2;
+
+  /// Input level (0-1 peak) above which the mic is treated as picking up
+  /// the reader's voice rather than background silence/noise, for
+  /// [tentativeWords] pacing. Tune if it fires too eagerly/rarely on a
+  /// given device's mic gain.
+  static const _speechThreshold = 0.04;
+
+  /// Roughly how long one spoken word takes — used only to pace
+  /// [tentativeWords]. Not derived from anything the reader actually
+  /// said, just a plausible reading cadence.
+  static const _tentativeWordPace = Duration(milliseconds: 350);
 
   bool isListening = false;
 
-  /// True while a just-recorded chunk is being uploaded and graded.
+  /// True only for the brief window after [stopListening] while a final,
+  /// still-in-flight utterance is being flushed and graded. Streaming
+  /// grading otherwise happens continuously in the background with
+  /// nothing analogous to the old per-chunk upload wait.
   bool isChecking = false;
 
   // ============================================================
@@ -36,8 +52,8 @@ class BookController extends GetxController {
 
   /// Index of the first word that hasn't been confirmed correct yet — the
   /// word the reader needs to get right before anything past it is
-  /// checked. A chunk graded wrong at this word leaves it here; the next
-  /// chunk is graded against the same word again.
+  /// checked. A segment graded wrong at this word leaves it here; the
+  /// next segment is graded against the same word again.
   int currentWordIndex = 0;
 
   /// Words that were pronounced correctly.
@@ -46,24 +62,41 @@ class BookController extends GetxController {
   /// Current word was pronounced incorrectly.
   final Set<int> wrongWords = {};
 
-  /// Called when the API reports every word has been read correctly.
-  Function()? onPageCompleted;
+  /// How many words past [currentWordIndex] are currently shown as
+  /// tentative — provisionally "you're around here", not a verdict. Paced
+  /// purely by how long the reader has been audibly speaking since the
+  /// last real result (see [_handleAmplitude]), with no idea whether
+  /// what's being said is actually right. Always reset to 0 the moment a
+  /// real segment result arrives, since that result is the actual verdict
+  /// for this stretch of words.
+  int _tentativeCount = 0;
 
-  Completer<void>? _chunkWaitCompleter;
+  /// Words `[currentWordIndex, currentWordIndex + _tentativeCount)`.
+  Set<int> get tentativeWords => {
+        for (var i = currentWordIndex;
+            i < (currentWordIndex + _tentativeCount).clamp(0, words.length);
+            i++)
+          i,
+      };
+
+  Duration _voicedSinceLastTentativeWord = Duration.zero;
+  DateTime? _lastAmplitudeAt;
+
+  /// Called when the server reports every word has been read correctly.
+  Function()? onPageCompleted;
 
   // ============================================================
   // START / STOP LISTENING
   // ============================================================
 
-  /// Starts a continuous loop of 5-second recording chunks: record, grade
-  /// against whatever text is still expected from [currentWordIndex]
-  /// onward, and repeat — until [stopListening] is called or the page is
-  /// completed.
+  /// Opens a live mic stream to the backend and starts grading each
+  /// utterance as the reader pauses — until [stopListening] is called or
+  /// the page is completed.
   ///
-  /// Each chunk's result only ever extends or corrects what came before —
-  /// [correctWords]/[wrongWords] are never wiped by a later response, so an
-  /// earlier line's coloring survives while later lines are still being
-  /// read.
+  /// Each segment's result only ever extends or corrects what came
+  /// before — [correctWords]/[wrongWords] are never wiped by a later
+  /// response, so an earlier line's coloring survives while later lines
+  /// are still being read.
   Future<void> startListening() async {
     if (isListening) return;
 
@@ -74,103 +107,118 @@ class BookController extends GetxController {
 
     if (currentWordIndex >= words.length) return;
 
-    if (!await _pronunciationCheck.hasPermission()) {
+    if (!await _speech.hasPermission()) {
       print('Microphone permission not granted');
+      return;
+    }
+
+    _tentativeCount = 0;
+    _voicedSinceLastTentativeWord = Duration.zero;
+    _lastAmplitudeAt = null;
+
+    try {
+      await _speech.start(
+        onSegment: _applySegment,
+        onAmplitude: _handleAmplitude,
+        onError: _handleStreamError,
+      );
+    } catch (e) {
+      print('Failed to start realtime stream: $e');
       return;
     }
 
     isListening = true;
     update();
-
-    unawaited(_runChunkLoop());
   }
 
-  Future<void> _runChunkLoop() async {
-    try {
-      await _pronunciationCheck.connect();
-    } catch (e) {
-      print('Failed to connect to pronunciation check server: $e');
-      isListening = false;
-      update();
-      return;
-    }
-
-    var isFirstChunk = true;
-
-    while (isListening && currentWordIndex < words.length) {
-      await _pronunciationCheck.startChunk();
-      await _waitForChunkWindow(
-        isFirstChunk ? _chunkDuration + _firstChunkGrace : _chunkDuration,
-      );
-      isFirstChunk = false;
-
-      if (!isListening) {
-        await _pronunciationCheck.cancelChunk();
-        break;
-      }
-
-      final path = await _pronunciationCheck.stopChunk();
-      if (path == null) continue;
-
-      isChecking = true;
-      update();
-
-      try {
-        final expectedText = words.sublist(currentWordIndex).join(' ');
-        final result = await _pronunciationCheck.checkPronunciation(
-          expectedText: expectedText,
-          audioFilePath: path,
-        );
-        _applyResult(result);
-      } catch (e) {
-        print('Pronunciation check failed: $e');
-      } finally {
-        isChecking = false;
-        update();
-      }
-    }
-
-    await _pronunciationCheck.disconnect();
+  void _handleStreamError(Object error) {
+    print('Realtime stream error: $error');
+    if (!isListening) return;
 
     isListening = false;
+    isChecking = false;
+    update();
+    unawaited(_speech.stop());
+  }
+
+  /// Advances [_tentativeCount] roughly once per [_tentativeWordPace] of
+  /// time spent audibly speaking (input above [_speechThreshold]) — a
+  /// rough, no-idea-if-it's-right pacer, not real recognition, filling the
+  /// gap between "the reader started talking" and the next finalized
+  /// segment actually confirming what was said.
+  void _handleAmplitude(double level) {
+    final now = DateTime.now();
+    final elapsed = _lastAmplitudeAt == null
+        ? Duration.zero
+        : now.difference(_lastAmplitudeAt!);
+    _lastAmplitudeAt = now;
+
+    if (level <= _speechThreshold) return;
+
+    final remaining = words.length - currentWordIndex - _tentativeCount;
+    if (remaining <= 0) return;
+
+    _voicedSinceLastTentativeWord += elapsed;
+    if (_voicedSinceLastTentativeWord < _tentativeWordPace) return;
+
+    _voicedSinceLastTentativeWord -= _tentativeWordPace;
+    _tentativeCount++;
     update();
   }
 
-  /// Waits out one chunk's recording window, or returns immediately if
-  /// [stopListening] completes it early.
-  Future<void> _waitForChunkWindow(Duration duration) async {
-    final completer = Completer<void>();
-    _chunkWaitCompleter = completer;
-
-    Timer(duration, () {
-      if (!completer.isCompleted) completer.complete();
-    });
-
-    await completer.future;
-    _chunkWaitCompleter = null;
-  }
-
-  /// Applies one chunk's graded words, starting at [currentWordIndex]:
+  /// Applies one finalized utterance, starting at [currentWordIndex]:
   /// consumes a correct prefix (advancing the pointer and marking each
   /// green), then stops at the first incorrect word — marking it red
   /// without touching anything past it — since that word must be
   /// re-attempted before validation can move on.
-  void _applyResult(PronunciationCheckResult result) {
-    print('Transcript: ${result.transcript}');
+  ///
+  /// First checks whether [transcript] looks like a genuine attempt at
+  /// the expected text at all — background noise or unrelated speech the
+  /// VAD still packages into an utterance gets transcribed as *something*,
+  /// and comparing that against the expected words head-on would mark the
+  /// next word wrong for no fault of the reader's own pronunciation. If it
+  /// doesn't look genuine, the segment is dropped entirely.
+  void _applySegment(String transcript) {
+    print('Segment: $transcript');
 
-    for (final word in result.words) {
-      if (currentWordIndex >= words.length) break;
+    _tentativeCount = 0;
+    _voicedSinceLastTentativeWord = Duration.zero;
 
-      if (word.isCorrect) {
-        correctWords.add(currentWordIndex);
-        wrongWords.remove(currentWordIndex);
-        currentWordIndex++;
-      } else {
-        wrongWords.add(currentWordIndex);
-        break;
-      }
+    final expectedText = words.sublist(currentWordIndex).join(' ');
+    if (!_looksLikeGenuineAttempt(transcript, expectedText)) {
+      print('Ignoring unrelated audio: "$transcript"');
+      update();
+      return;
     }
 
+    final heard = _normalizedWords(transcript);
+    var h = 0;
+    var w = currentWordIndex;
+
+    while (w < words.length && h < heard.length) {
+      final expectedWordParts = _normalizedWords(words[w]);
+      final expectedWord = expectedWordParts.isEmpty ? '' : expectedWordParts.first;
+
+      var matchOffset = -1;
+      for (var k = 0; k <= _matchLookahead && h + k < heard.length; k++) {
+        if (heard[h + k] == expectedWord) {
+          matchOffset = k;
+          break;
+        }
+      }
+
+      if (matchOffset == -1) {
+        wrongWords.add(w);
+        break;
+      }
+
+      correctWords.add(w);
+      wrongWords.remove(w);
+      w++;
+      h += matchOffset + 1;
+    }
+
+    currentWordIndex = w;
     update();
 
     if (currentWordIndex >= words.length) {
@@ -179,23 +227,84 @@ class BookController extends GetxController {
     }
   }
 
-  /// Ends the chunk loop — immediately if it's mid-wait, otherwise after
-  /// the in-flight chunk finishes grading — without discarding any
-  /// progress already recorded in [correctWords]/[wrongWords].
+  /// Below this many matched words, a segment is rejected outright
+  /// regardless of ratio. Whisper reliably hallucinates short filler text
+  /// ("the", "you", "thank you") from silence or background noise once a
+  /// VAD false-triggers on it; a single coincidentally-matching word is
+  /// nowhere near enough evidence that the reader actually said anything,
+  /// no matter how short the heard transcript is.
+  static const _minMatchedWords = 2;
+
+  /// True if enough of [transcript] plausibly belongs to the *start* of
+  /// [expectedText] — in roughly the same order — to treat this as the
+  /// reader actually attempting those words, rather than background noise,
+  /// silence, or unrelated speech the mic happened to pick up. Deliberately
+  /// lenient about which words match (a single badly mispronounced word
+  /// among an otherwise on-topic sentence still passes easily), but
+  /// strict about order and about only comparing against the next
+  /// handful of words — not the whole remaining page — so a coincidental
+  /// shared word doesn't make unrelated speech look genuine.
+  bool _looksLikeGenuineAttempt(String transcript, String expectedText) {
+    final heard = _normalizedWords(transcript);
+    if (heard.isEmpty) return false;
+
+    final expectedWindow =
+        _normalizedWords(expectedText).take(_maxWordsPerSegment).toList();
+
+    final matched = _longestCommonSubsequenceLength(heard, expectedWindow);
+    if (matched < _minMatchedWords) return false;
+
+    return matched / heard.length >= 0.5;
+  }
+
+  /// Standard O(n*m) longest-common-subsequence length, order-preserving
+  /// (unlike a set-based overlap count, "b a" against "a b" scores 1, not
+  /// 2) so words matching only because they're scattered throughout a
+  /// long expected passage don't count as attempting it in sequence.
+  int _longestCommonSubsequenceLength(List<String> a, List<String> b) {
+    final dp = List.generate(a.length + 1, (_) => List.filled(b.length + 1, 0));
+
+    for (var i = 1; i <= a.length; i++) {
+      for (var j = 1; j <= b.length; j++) {
+        dp[i][j] = a[i - 1] == b[j - 1]
+            ? dp[i - 1][j - 1] + 1
+            : (dp[i - 1][j] > dp[i][j - 1] ? dp[i - 1][j] : dp[i][j - 1]);
+      }
+    }
+
+    return dp[a.length][b.length];
+  }
+
+  List<String> _normalizedWords(String text) => text
+      .toLowerCase()
+      .replaceAll(RegExp(r"[^\w\s']"), '')
+      .split(RegExp(r'\s+'))
+      .where((w) => w.isNotEmpty)
+      .toList();
+
+  /// Sends a burst of silence so the server's VAD finalizes whatever the
+  /// reader was still mid-utterance on, waits briefly for that last
+  /// result, then tears the stream down — without discarding any progress
+  /// already recorded in [correctWords]/[wrongWords].
+  ///
+  /// Doesn't return until that flush has actually finished, so a caller
+  /// that immediately calls [startListening] again is guaranteed to start
+  /// a fresh session only after the old one is completely gone, never
+  /// running the two side by side.
   Future<void> stopListening() async {
     if (!isListening) return;
 
     isListening = false;
-    _endChunkWait();
-
+    isChecking = true;
     update();
-  }
 
-  void _endChunkWait() {
-    final waiter = _chunkWaitCompleter;
-    if (waiter != null && !waiter.isCompleted) {
-      waiter.complete();
-    }
+    _speech.sendSilencePadding();
+    await Future<void>.delayed(const Duration(milliseconds: 1500));
+
+    await _speech.stop();
+
+    isChecking = false;
+    update();
   }
 
   // ============================================================
@@ -214,6 +323,8 @@ class BookController extends GetxController {
 
     correctWords.clear();
     wrongWords.clear();
+    _tentativeCount = 0;
+    _voicedSinceLastTentativeWord = Duration.zero;
 
     update();
 
@@ -227,10 +338,7 @@ class BookController extends GetxController {
   @override
   void onClose() {
     isListening = false;
-    _endChunkWait();
-
-    _pronunciationCheck.cancelChunk();
-    _pronunciationCheck.dispose();
+    _speech.dispose();
 
     super.onClose();
   }

@@ -16,6 +16,7 @@ const _panelMid = Color(0xFF1B1440);
 const _pageBg = Color(0xFFF8F9FF);
 const _correctColor = Color(0xFF10B981);
 const _wrongColor = Color(0xFFEF4444);
+const _tentativeColor = Color(0xFF6366F1);
 const _unattemptedColor = Color(0xFF1E293B);
 
 /// Guards [_speakWord] against a rapid double-tap on the "hear it" speaker
@@ -255,8 +256,11 @@ class BookPageView extends StatelessWidget {
   }
 
   /// Builds one word's span. Words not yet attempted keep the paragraph's
-  /// default color and aren't tappable. A graded-wrong word is red, bold,
-  /// and tappable to open a "hear it" dialog.
+  /// default color and aren't tappable. A word the live mic input has
+  /// tentatively paced past (but hasn't been graded yet) gets a light,
+  /// provisional highlight; a graded-wrong word is red, bold, and
+  /// tappable to open a "hear it" dialog. Graded results always win over
+  /// a tentative guess for the same word.
   TextSpan _wordSpan({
     required BuildContext context,
     required String word,
@@ -266,6 +270,9 @@ class BookPageView extends StatelessWidget {
   }) {
     final isCorrect = controller.correctWords.contains(wordIndex);
     final isWrong = controller.wrongWords.contains(wordIndex);
+    final isTentative = !isCorrect &&
+        !isWrong &&
+        controller.tentativeWords.contains(wordIndex);
 
     return TextSpan(
       text: trailingSpace ? '$word ' : word,
@@ -274,7 +281,9 @@ class BookPageView extends StatelessWidget {
             ? _correctColor
             : isWrong
                 ? _wrongColor
-                : _unattemptedColor,
+                : isTentative
+                    ? _tentativeColor
+                    : _unattemptedColor,
         fontWeight: isWrong ? FontWeight.bold : FontWeight.normal,
       ),
       recognizer: isWrong
