@@ -26,6 +26,56 @@ const _unattemptedColor = Color(0xFF1E293B);
 /// single active "hear it" flow.
 bool _isSpeakingWord = false;
 
+/// Plays the model pronunciation of [word] through the speaker. The Azure
+/// recognizer stays live on the mic for the whole page, dialog or no dialog
+/// — if it were still listening while this plays, the mic would pick the
+/// device's own speaker output back up and Azure would grade *that* as the
+/// reader's attempt, "correcting" the word on its own without the reader
+/// saying anything. So listening is paused for exactly the duration of
+/// playback (TtsService.speak awaits completion) and resumed right after,
+/// only if it was actually running before.
+///
+/// [onPreparing] is told `true` the moment this is invoked and `false` as
+/// soon as the TTS engine's own start callback fires — the gap between a
+/// tap and sound actually coming out (engine spin-up, voice loading) is
+/// real, so [_SpeakerButton] uses this to show a "getting ready" state
+/// instead of sitting there looking unresponsive.
+///
+/// Guarded by [_isSpeakingWord] against a rapid double-tap on the speaker
+/// button: without it, a second tap landing while the first call is still
+/// mid-flight can read [BookController.isListening] as already false (the
+/// first call already paused it) and skip straight to playing the word
+/// again, which is how the word ends up spoken twice for one tap.
+Future<void> _speakWord(
+  String word, {
+  required ValueChanged<bool> onPreparing,
+}) async {
+  if (_isSpeakingWord) return;
+  _isSpeakingWord = true;
+  onPreparing(true);
+
+  try {
+    final controller = Get.find<BookController>();
+    final wasListening = controller.isListening;
+
+    if (wasListening) {
+      await controller.stopListening();
+    }
+
+    await Get.find<TtsService>().speak(
+      word,
+      onStart: () => onPreparing(false),
+    );
+
+    if (wasListening) {
+      await controller.startListening();
+    }
+  } finally {
+    _isSpeakingWord = false;
+    onPreparing(false);
+  }
+}
+
 class BookPageView extends StatelessWidget {
   final BookPage page;
   final int pageIndex;
@@ -243,43 +293,6 @@ class BookPageView extends StatelessWidget {
     );
   }
 
-  /// Plays the model pronunciation of [word] through the speaker. The
-  /// Azure recognizer stays live on the mic for the whole page, dialog or
-  /// no dialog — if it were still listening while this plays, the mic
-  /// would pick the device's own speaker output back up and Azure would
-  /// grade *that* as the reader's attempt, "correcting" the word on its
-  /// own without the reader saying anything. So listening is paused for
-  /// exactly the duration of playback (TtsService.speak awaits completion)
-  /// and resumed right after, only if it was actually running before.
-  ///
-  /// Guarded by [_isSpeakingWord] against a rapid double-tap on the
-  /// speaker button: without it, a second tap landing while the first
-  /// call is still mid-flight can read [BookController.isListening] as
-  /// already false (the first call already paused it) and skip straight to
-  /// playing the word again, which is how the word ends up spoken twice
-  /// for one tap.
-  Future<void> _speakWord(String word) async {
-    if (_isSpeakingWord) return;
-    _isSpeakingWord = true;
-
-    try {
-      final controller = Get.find<BookController>();
-      final wasListening = controller.isListening;
-
-      if (wasListening) {
-        await controller.stopListening();
-      }
-
-      await Get.find<TtsService>().speak(word);
-
-      if (wasListening) {
-        await controller.startListening();
-      }
-    } finally {
-      _isSpeakingWord = false;
-    }
-  }
-
   void _showWrongWordDialog(BuildContext context, String word) {
     showDialog(
       context: context,
@@ -348,9 +361,7 @@ class BookPageView extends StatelessWidget {
                   ),
                 ),
                 SizedBox(height: 3.h),
-                _SpeakerButton(
-                  onTap: () => _speakWord(word),
-                ),
+                _SpeakerButton(word: word),
                 SizedBox(height: 3.h),
                 TextButton(
                   onPressed: () => Navigator.of(dialogContext).pop(),
@@ -382,13 +393,31 @@ class BookPageView extends StatelessWidget {
   }
 }
 
-/// Glowing gradient speaker button used inside the wrong-word dialog. Purely
-/// presentational — [onTap] is the same TTS callback the plain IconButton
-/// used to call.
-class _SpeakerButton extends StatelessWidget {
-  const _SpeakerButton({required this.onTap});
+/// Glowing gradient speaker button used inside the wrong-word dialog. Drives
+/// [_speakWord] itself and shows a spinner for the gap between the tap and
+/// the TTS engine's own confirmation that sound has actually started, via
+/// [_speakWord]'s `onPreparing` — otherwise a tap here looked unresponsive
+/// for however long the engine took to spin up.
+class _SpeakerButton extends StatefulWidget {
+  const _SpeakerButton({required this.word});
 
-  final VoidCallback onTap;
+  final String word;
+
+  @override
+  State<_SpeakerButton> createState() => _SpeakerButtonState();
+}
+
+class _SpeakerButtonState extends State<_SpeakerButton> {
+  bool _preparing = false;
+
+  void _handleTap() {
+    _speakWord(
+      widget.word,
+      onPreparing: (preparing) {
+        if (mounted) setState(() => _preparing = preparing);
+      },
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -396,7 +425,7 @@ class _SpeakerButton extends StatelessWidget {
       color: Colors.transparent,
       shape: const CircleBorder(),
       child: InkWell(
-        onTap: onTap,
+        onTap: _preparing ? null : _handleTap,
         customBorder: const CircleBorder(),
         child: Container(
           width: 9.h,
@@ -416,11 +445,19 @@ class _SpeakerButton extends StatelessWidget {
               ),
             ],
           ),
-          child: Icon(
-            Icons.volume_up_rounded,
-            color: Colors.white,
-            size: 4.h,
-          ),
+          child: _preparing
+              ? Padding(
+                  padding: EdgeInsets.all(2.4.h),
+                  child: const CircularProgressIndicator(
+                    strokeWidth: 2.5,
+                    valueColor: AlwaysStoppedAnimation(Colors.white),
+                  ),
+                )
+              : Icon(
+                  Icons.volume_up_rounded,
+                  color: Colors.white,
+                  size: 4.h,
+                ),
         ),
       ),
     );
