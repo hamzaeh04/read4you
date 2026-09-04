@@ -46,3 +46,5 @@ app.*.map.json
 
 # FVM Version Cache
 .fvm/
+# Local-only secrets, never commit real credentials
+lib/core/config/azure_speech_secrets.dart
