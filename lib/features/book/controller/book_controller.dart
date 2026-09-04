@@ -85,6 +85,12 @@ class BookController extends GetxController {
   /// Called when the server reports every word has been read correctly.
   Function()? onPageCompleted;
 
+  /// Called once per [startListening] the moment the stream connection is
+  /// genuinely live (the server's own `ready` message), not just once the
+  /// WebSocket handshake completes — lets a caller show a "connecting"
+  /// state for exactly that gap instead of a button that looks broken.
+  Function()? onStreamReady;
+
   // ============================================================
   // START / STOP LISTENING
   // ============================================================
@@ -107,8 +113,18 @@ class BookController extends GetxController {
 
     if (currentWordIndex >= words.length) return;
 
+    // Flips the button on immediately rather than after the connection
+    // below actually finishes — that's a real network round-trip (WebSocket
+    // handshake over the tunnel), not something that resolves instantly,
+    // and a button that stays visually inert for a second-plus after being
+    // tapped reads as broken. It only reverts if something actually fails.
+    isListening = true;
+    update();
+
     if (!await _speech.hasPermission()) {
       print('Microphone permission not granted');
+      isListening = false;
+      update();
       return;
     }
 
@@ -121,14 +137,13 @@ class BookController extends GetxController {
         onSegment: _applySegment,
         onAmplitude: _handleAmplitude,
         onError: _handleStreamError,
+        onReady: () => onStreamReady?.call(),
       );
     } catch (e) {
       print('Failed to start realtime stream: $e');
-      return;
+      isListening = false;
+      update();
     }
-
-    isListening = true;
-    update();
   }
 
   void _handleStreamError(Object error) {
@@ -329,6 +344,22 @@ class BookController extends GetxController {
     update();
 
     print('Loaded ${words.length} words');
+  }
+
+  /// Clears all reading progress on the current page — every word goes
+  /// back to unattempted — without reloading its text. Stops listening
+  /// first if a session is active, so a segment already in flight can't
+  /// land right after and immediately repopulate what was just cleared.
+  Future<void> resetPage() async {
+    await stopListening();
+
+    currentWordIndex = 0;
+    correctWords.clear();
+    wrongWords.clear();
+    _tentativeCount = 0;
+    _voicedSinceLastTentativeWord = Duration.zero;
+
+    update();
   }
 
   // ============================================================

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:get/get.dart';
 import 'package:sizer/sizer.dart';
 
+import '../../../core/services/dictionary/dictionary_service.dart';
 import '../../../core/services/tts/tts_service.dart';
 import '../controller/book_controller.dart';
 import '../model/book_model.dart';
@@ -363,6 +364,8 @@ class BookPageView extends StatelessWidget {
                 SizedBox(height: 3.h),
                 _SpeakerButton(word: word),
                 SizedBox(height: 3.h),
+                _MeaningPanel(word: word),
+                SizedBox(height: 3.h),
                 TextButton(
                   onPressed: () => Navigator.of(dialogContext).pop(),
                   style: TextButton.styleFrom(
@@ -387,6 +390,124 @@ class BookPageView extends StatelessWidget {
               ],
             ),
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Plain-English definition shown under the "hear it" speaker button in the
+/// wrong-word dialog, so a reader gets both what the word sounds like and
+/// what it means in one place. Looked up fresh per dialog open rather than
+/// cached — these are single common words, and a lookup is cheap. Fails
+/// silently (collapses to nothing) if the word isn't found or the lookup
+/// errors, since a missing definition shouldn't block the rest of the
+/// dialog for what's meant to be a lightweight reading aid.
+class _MeaningPanel extends StatelessWidget {
+  const _MeaningPanel({required this.word});
+
+  final String word;
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<String?>(
+      future: DictionaryService().getMeaning(word),
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return SizedBox(
+            height: 2.2.h,
+            width: 2.2.h,
+            child: const CircularProgressIndicator(
+              strokeWidth: 2,
+              valueColor: AlwaysStoppedAnimation(Colors.white38),
+            ),
+          );
+        }
+
+        final meaning = snapshot.data;
+        if (meaning == null || meaning.isEmpty) {
+          return const SizedBox.shrink();
+        }
+
+        return Container(
+          padding: EdgeInsets.symmetric(horizontal: 4.w, vertical: 1.5.h),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(16),
+            color: Colors.white.withOpacity(0.06),
+            border: Border.all(color: Colors.white.withOpacity(0.12)),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Expanded(
+                child: Text(
+                  meaning,
+                  style: TextStyle(
+                    fontSize: 1.6.h,
+                    height: 1.4,
+                    color: Colors.white70,
+                  ),
+                ),
+              ),
+              SizedBox(width: 2.w),
+              _MeaningSpeakerIcon(meaning: meaning),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Small icon-only speaker button next to a word's meaning, so the
+/// definition can be read aloud the same way the word itself can — reuses
+/// [_speakWord] as-is, since it works for any text, not just a single
+/// word, including the same mic pause/resume and double-tap guarding.
+class _MeaningSpeakerIcon extends StatefulWidget {
+  const _MeaningSpeakerIcon({required this.meaning});
+
+  final String meaning;
+
+  @override
+  State<_MeaningSpeakerIcon> createState() => _MeaningSpeakerIconState();
+}
+
+class _MeaningSpeakerIconState extends State<_MeaningSpeakerIcon> {
+  bool _preparing = false;
+
+  void _handleTap() {
+    _speakWord(
+      widget.meaning,
+      onPreparing: (preparing) {
+        if (mounted) setState(() => _preparing = preparing);
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.transparent,
+      shape: const CircleBorder(),
+      child: InkWell(
+        onTap: _preparing ? null : _handleTap,
+        customBorder: const CircleBorder(),
+        child: Padding(
+          padding: EdgeInsets.all(0.8.h),
+          child: _preparing
+              ? SizedBox(
+                  width: 1.8.h,
+                  height: 1.8.h,
+                  child: const CircularProgressIndicator(
+                    strokeWidth: 2,
+                    valueColor: AlwaysStoppedAnimation(Colors.white70),
+                  ),
+                )
+              : Icon(
+                  Icons.volume_up_rounded,
+                  size: 2.2.h,
+                  color: Colors.white70,
+                ),
         ),
       ),
     );

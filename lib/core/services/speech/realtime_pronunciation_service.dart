@@ -56,10 +56,15 @@ class RealtimePronunciationService {
   /// [onError] fires for a server-reported error or a connection failure.
   /// The session should be treated as unusable once this fires — call
   /// [stop] and let the reader start a fresh one.
+  ///
+  /// [onReady] fires once the server's own `ready` message confirms the
+  /// stream is genuinely live — the WebSocket handshake completing is not
+  /// by itself proof the server is set up and listening yet.
   Future<void> start({
     required ValueChanged<String> onSegment,
     required ValueChanged<double> onAmplitude,
     required ValueChanged<Object> onError,
+    VoidCallback? onReady,
   }) async {
     if (_channel != null) return;
 
@@ -68,7 +73,7 @@ class RealtimePronunciationService {
     _channel = channel;
 
     _wsSub = channel.stream.listen(
-      (message) => _handleMessage(message, onSegment, onError),
+      (message) => _handleMessage(message, onSegment, onError, onReady),
       onError: onError,
       onDone: () => _channel = null,
     );
@@ -91,6 +96,7 @@ class RealtimePronunciationService {
     dynamic message,
     ValueChanged<String> onSegment,
     ValueChanged<Object> onError,
+    VoidCallback? onReady,
   ) {
     if (message is! String) return;
 
@@ -103,7 +109,7 @@ class RealtimePronunciationService {
 
     switch (data['type']) {
       case 'ready':
-        // Informational only — confirms the server's stream config.
+        onReady?.call();
         break;
       case 'error':
         onError(StateError(data['detail']?.toString() ?? 'Stream error'));
